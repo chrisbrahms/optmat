@@ -246,10 +246,12 @@ class SimpleAvalanche:
     corrected form takes ln 2 and the critical energy, the long-pulse limit of the
     multiple rate equations for many photons (Rethfeld 2006,
     doi:10.1103/PhysRevB.73.035101). ``corrected=False`` is the common sigma I / gap,
-    kept only to reproduce published simulations.
+    kept only to reproduce published simulations. ``saturates`` multiplies the rate by
+    the share of units not yet ionised, which the propagation code applies.
     """
 
     corrected: bool = True
+    saturates: bool = True
 
 
 @dataclass(frozen=True)
