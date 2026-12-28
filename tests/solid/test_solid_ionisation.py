@@ -11,6 +11,7 @@ from scipy.integrate import quad, solve_ivp
 from optmat.solid.ionisation import (
     DynamicalAvalanche,
     KeldyshRate,
+    MultiphotonRate,
     SimpleAvalanche,
     circular_to_linear_ratio,
     keldysh_rate,
@@ -184,3 +185,50 @@ def test_avalanche_coefficient():
         SimpleAvalanche(coefficient=1e-4)
     with pytest.raises(ValueError, match="finite and positive"):
         SimpleAvalanche(coefficient=-1e-4, index=1.8)
+
+
+def test_multiphoton_rate_loses_the_absorbed_power():
+    """Each event takes the order times the photon energy out of the beam."""
+    beta, intensity, index = 3.1e-65, 5e16, 1.82
+    law = MultiphotonRate.from_absorption(800e-9, 5, beta, index)
+    amplitude = np.sqrt(2 * intensity / (index * epsilon_0 * c))
+    lost = float(law.rate(amplitude)) * 5 * hbar * 2 * np.pi * c / 800e-9
+    assert lost == pytest.approx(beta * intensity**5, rel=1e-12)
+
+
+def test_multiphoton_rate_of_silica():
+    """Temnov 2006, Table I: 7.5e-47 s^-1 cm^9/W^6, so 7.5e37 at 1e17 W/m^2 inside."""
+    law = solid_ionisation("SiO2", 800e-9, rate="multiphoton").photoionisation
+    assert isinstance(law, MultiphotonRate)
+    # cm^9/W^6 per volume: (1e-2 m)^9 per (1 W)^6.
+    assert law.coefficient == pytest.approx(7.5e-47 * 1e-18, rel=1e-12, abs=0)
+    amplitude = np.sqrt(2 * 1e17 / (1.453 * epsilon_0 * c))
+    assert float(law.rate(amplitude)) == pytest.approx(7.5e37, rel=1e-9)
+    assert float(law.rate(0.0)) == 0
+
+
+def test_scaled_keldysh_meets_the_multiphoton_rate():
+    """The two agree at the calibration point and part away from it."""
+    amplitude = np.sqrt(2 * 1e17 / (1.82 * epsilon_0 * c))
+    one, other = (
+        solid_ionisation("YAG", 800e-9, rate=kind).photoionisation
+        for kind in ("keldysh", "multiphoton")
+    )
+    assert one.rate(amplitude) == pytest.approx(other.rate(amplitude), rel=1e-9)
+    assert other.rate(3 * amplitude) > 2 * one.rate(3 * amplitude)
+
+
+def test_multiphoton_rate_refusals():
+    """It belongs to one wavelength and polarisation, and takes whole photons."""
+    with pytest.raises(ValueError, match="the rate is for"):
+        solid_ionisation("YAG", 1055e-9, rate="multiphoton")
+    with pytest.raises(ValueError, match="linear light"):
+        solid_ionisation("YAG", 800e-9, rate="multiphoton", polarisation="circular")
+    with pytest.raises(ValueError, match="whole number"):
+        MultiphotonRate(800e-9, 5.5, 1e-60, 1.8)
+    with pytest.raises(ValueError, match="only linear and circular"):
+        MultiphotonRate(800e-9, 5, 1e-60, 1.8, "elliptical")
+    with pytest.raises(ValueError, match="coefficient must be"):
+        MultiphotonRate(800e-9, 5, -1e-60, 1.8)
+    with pytest.raises(ValueError, match="finite and non-negative"):
+        MultiphotonRate(800e-9, 5, 1e-60, 1.8).rate(np.nan)

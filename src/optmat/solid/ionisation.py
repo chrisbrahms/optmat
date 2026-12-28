@@ -30,6 +30,7 @@ from scipy.special import dawsn, ellipe, ellipk, erfc, jv
 __all__ = [
     "DynamicalAvalanche",
     "KeldyshRate",
+    "MultiphotonRate",
     "NoAvalanche",
     "PhotoionisationRate",
     "Polarisation",
@@ -50,8 +51,7 @@ _NO_RATE: Final = 1e7
 class PhotoionisationRate(Protocol):
     """What a propagation code needs of a photoionisation rate.
 
-    Any other rate (a measured multiphoton coefficient, say) can replace
-    :class:`KeldyshRate` by providing this method.
+    :class:`KeldyshRate` and :class:`MultiphotonRate` provide it; so may any other rate.
     """
 
     def rate(self, amplitude: ArrayLike) -> np.ndarray:
@@ -247,13 +247,86 @@ class KeldyshRate:
 
 
 @dataclass(frozen=True)
+class MultiphotonRate:
+    """A measured multiphoton rate, coefficient * I^order, I the intensity inside.
+
+    It holds at the wavelength and polarisation of the measurement, and only while the
+    order stays that of the lowest channel (Keldysh parameter well above one): at higher
+    intensity it can exceed the full rate many times over. Nothing here scales it.
+
+    Attributes
+    ----------
+    wavelength : float
+        Vacuum wavelength of the measurement, m.
+    order : int
+        Number of photons.
+    coefficient : float
+        Rate per volume over I^order, m^-3 s^-1 (m^2/W)^order.
+    index : float
+        Refractive index that turns the amplitude into intensity.
+    polarisation : {'linear', 'circular'}
+        Polarisation of the measurement.
+    """
+
+    wavelength: float
+    order: int
+    coefficient: float
+    index: float
+    polarisation: str = "linear"
+
+    def __post_init__(self) -> None:
+        """Refuse an unusable number."""
+        if self.polarisation not in ("linear", "circular"):
+            msg = f"only linear and circular light, not {self.polarisation!r}"
+            raise ValueError(msg)
+        if isinstance(self.order, bool) or self.order != int(self.order):
+            msg = f"the order is a whole number of photons, not {self.order!r}"
+            raise ValueError(msg)
+        for name in ("wavelength", "order", "coefficient", "index"):
+            value = getattr(self, name)
+            if not (np.isfinite(value) and value > 0):
+                msg = f"{name} must be finite and positive, not {value!r}"
+                raise ValueError(msg)
+
+    @classmethod
+    def from_absorption(
+        cls,
+        wavelength: float,
+        order: int,
+        absorption: float,
+        index: float,
+        polarisation: str = "linear",
+    ) -> "MultiphotonRate":
+        """Return the rate behind dI/dz = -absorption * I^order.
+
+        The absorption is in m^(2 order - 3) / W^(order - 1). Each event takes
+        ``order`` photons, so the rate is the absorbed power density over ``order``
+        photon energies.
+        """
+        photon = hbar * 2 * np.pi * c / wavelength
+        coefficient = absorption / (order * photon)
+        return cls(wavelength, order, coefficient, index, polarisation)
+
+    def rate(self, amplitude: ArrayLike) -> np.ndarray:
+        """Return the cycle-averaged rate in m^-3 s^-1 at an amplitude in V/m."""
+        field = np.asarray(amplitude, dtype=float)
+        if not np.all(np.isfinite(field)) or np.any(field < 0):
+            msg = "a field amplitude must be finite and non-negative"
+            raise ValueError(msg)
+        intensity = self.index * epsilon_0 * c * field**2 / 2
+        # coefficient alone can be near the smallest double: the power goes first.
+        root = self.coefficient ** (1 / self.order)
+        return np.asarray((root * intensity) ** self.order)
+
+
+@dataclass(frozen=True)
 class NoAvalanche:
     """No impact ionisation. Carriers still absorb through the Drude current."""
 
 
 @dataclass(frozen=True)
 class SimpleAvalanche:
-    """An impact rate proportional to the heating power, with no heating delay.
+    """An impact rate proportional to the heating power, without a heating delay.
 
     The rate per electron is ``efficiency * P / energy``, P the heating power. The
     corrected form takes ln 2 and the critical energy, the long-pulse limit of the
@@ -266,7 +339,8 @@ class SimpleAvalanche:
     fits to damage thresholds state it (Xu 2007, doi:10.1016/j.optcom.2007.01.079, Eq.
     1); ``corrected`` and the heating then play no part. Such a number belongs to its
     own wavelength. The carriers' energy still comes from the Drude current, so a
-    coefficient above sigma / gap would create energy: ``simple_impact_rate`` refuses it.
+    coefficient above sigma / gap would create energy; ``simple_impact_rate`` refuses
+    one.
 
     Attributes
     ----------
@@ -356,6 +430,13 @@ class SolidIonisation:
     threshold_ratio: float = 1.5
     avalanche: NoAvalanche | SimpleAvalanche | DynamicalAvalanche = NoAvalanche()
 
+    def __post_init__(self) -> None:
+        """Refuse a rate that belongs to another wavelength."""
+        at = getattr(self.photoionisation, "wavelength", self.wavelength)
+        if not np.isclose(at, self.wavelength, rtol=1e-3, atol=0):
+            msg = f"the rate is for {at:.4g} m, not {self.wavelength:.4g} m"
+            raise ValueError(msg)
+
     @property
     def omega(self) -> float:
         """Angular frequency, rad/s."""
@@ -431,6 +512,8 @@ class _Set:
     index: float
     calibration: tuple[float, float, float]
     """Wavelength (m), internal intensity (W/m^2) and rate (m^-3 s^-1) measured."""
+    order: int
+    """Number of photons of the measured rate."""
 
 
 _SETS: Final = {
@@ -439,14 +522,14 @@ _SETS: Final = {
     # point sits just past a channel closing of this model: its scale (about 300) makes
     # the rate up to 5 times too high just below it. Refit over a range before use.
     "SiO2": _Set(9.0, 0.3, 1.0, 1e-15, 2.2e28, 150e-15, 1.1, 1.453,
-                 (800e-9, 1e17, 7.5e37)),
+                 (800e-9, 1e17, 7.5e37), 6),
     "Al2O3": _Set(9.9, 0.3, 1.0, 1.2e-15, 2.35e28, np.inf, 1.5, 1.76,
-                  (800e-9, 1e17, 2.0e38)),
+                  (800e-9, 1e17, 2.0e38), 6),
     # YAG: no sourced plasma set exists; gap, mass and time are judgements. Calibration:
     # five-photon coefficient 3.1e-65 m^7/W^4 (Okhrimchuk 2009,
     # doi:10.1134/S1054660X09070081), possibly too high.
     "YAG": _Set(7.7, 0.6, 1.0, 1e-15, 4.63e27, np.inf, 1.5, 1.82,
-                (800e-9, 1e17, 3.1e-65 * 1e85 / (5 * hbar * 2 * np.pi * c / 800e-9))),
+                (800e-9, 1e17, 3.1e20 / (5 * hbar * 2 * np.pi * c / 800e-9)), 5),
 }  # fmt: skip
 
 
@@ -458,6 +541,7 @@ def solid_ionisation(
     avalanche: NoAvalanche | SimpleAvalanche | DynamicalAvalanche | None = None,
     polarisation: str = "linear",
     calibrated: bool = True,
+    rate: Literal["keldysh", "multiphoton"] = "keldysh",
 ) -> SolidIonisation:
     """Return a provisional parameter set for ``"SiO2"``, ``"Al2O3"`` or ``"YAG"``.
 
@@ -472,7 +556,10 @@ def solid_ionisation(
     polarisation : {'linear', 'circular'}, optional
         Polarisation of the light.
     calibrated : bool, optional
-        Scale the rate to the measured one at the set's calibration point.
+        Scale the Keldysh rate to the measured one at the set's calibration point.
+    rate : {'keldysh', 'multiphoton'}, optional
+        The measured power law itself with ``"multiphoton"``: linear light, and only at
+        the wavelength of the measurement.
 
     Returns
     -------
@@ -481,14 +568,26 @@ def solid_ionisation(
     """
     one = _SETS[material]
     gap, mass = one.gap * e, one.reduced_mass * m_e
-    scale = 1.0
-    if calibrated:
-        at, intensity, measured = one.calibration
+    at, intensity, measured = one.calibration
+    law: PhotoionisationRate
+    if rate == "multiphoton":
+        if polarisation != "linear":
+            msg = "the measured coefficients are for linear light"
+            raise ValueError(msg)
+        coefficient = measured / intensity**one.order
+        law = MultiphotonRate(at, one.order, coefficient, one.index)
+    elif rate == "keldysh":
+        law = KeldyshRate(wavelength, gap, mass, 1.0, polarisation)
+    else:
+        msg = f"rate must be 'keldysh' or 'multiphoton', not {rate!r}"
+        raise ValueError(msg)
+    if calibrated and isinstance(law, KeldyshRate):
         field = np.sqrt(2 * intensity / (one.index * epsilon_0 * c))
         scale = KeldyshRate(at, gap, mass).calibrated(field, measured).scale
+        law = replace(law, scale=scale)
     return SolidIonisation(
         material,
-        KeldyshRate(wavelength, gap, mass, scale, polarisation),
+        law,
         wavelength,
         gap,
         mass,
