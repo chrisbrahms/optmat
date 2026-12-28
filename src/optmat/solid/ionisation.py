@@ -42,8 +42,8 @@ __all__ = [
 
 type Polarisation = Literal["linear", "circular"]
 
-_SPAN: Final = (1e7, 1e11)
-"""Amplitudes (V/m) over which the tabulated circular ratio is built."""
+_NO_RATE: Final = 1e7
+"""Amplitude (V/m) at and below which circular light is given no ionisation."""
 
 
 @runtime_checkable
@@ -95,6 +95,7 @@ def keldysh_rate(
     doi:10.1117/1.OE.53.12.122515, Eq. 3), and the prefactor is omega/(9 pi), half of
     Keldysh's, so that the tunnelling limit is the cycle average of Kane 1959
     (doi:10.1016/0022-3697(60)90035-4, Eq. 39), which counts both spins.
+    Gruzdev's printed prefactor is four times this one, 4 omega/(9 pi).
 
     Parameters
     ----------
@@ -113,6 +114,9 @@ def keldysh_rate(
         Rate, m^-3 s^-1.
     """
     field = np.asarray(amplitude, dtype=float)
+    if not np.all(np.isfinite(field)) or np.any(field < 0):
+        msg = "a field amplitude must be finite and non-negative"
+        raise ValueError(msg)
     omega = 2 * np.pi * c / wavelength
     flat = [
         _keldysh_scalar(one, omega, gap, reduced_mass) if one > 0 else 0.0
@@ -151,18 +155,21 @@ def circular_to_linear_ratio(
     vector = amplitude / field_au / omega
     band, mass = gap / hartree, reduced_mass / m_e
     quiver = vector**2 / (4 * mass)
-    cosines, weights = np.polynomial.legendre.leggauss(48)
-    n_time = 1024
-    phase = 2 * np.pi * np.arange(n_time) / n_time
     linear = circular = 0.0
     order = int(np.floor((band + quiver) / omega)) + 1
-    for photon in range(order, order + 600):
+    # The sums over angle and time must resolve the action, whose size grows as the
+    # photon number: a fixed time grid aliases and the ratio collapses.
+    cosines, weights = np.polynomial.legendre.leggauss(max(48, order // 2))
+    for photon in range(order, 6 * order + 600):
         kinetic = photon * omega - band - quiver
         momentum = np.sqrt(2 * mass * kinetic)
         x = vector / np.sqrt(2) * momentum * np.sqrt(1 - cosines**2) / (mass * omega)
         add_circular = np.sqrt(kinetic) * np.sum(
             weights * (jv(photon - 1, x) ** 2 + jv(photon + 1, x) ** 2) / 4
         )
+        fastest = photon + (momentum * vector / mass + vector**2 / (4 * mass)) / omega
+        n_time = 2 ** int(np.ceil(np.log2(1.5 * fastest + 256)))
+        phase = 2 * np.pi * np.arange(n_time) / n_time
         action = (
             momentum * cosines[:, None] * vector * np.sin(phase) / mass
             + vector**2 * np.sin(2 * phase) / (8 * mass)
@@ -174,8 +181,9 @@ def circular_to_linear_ratio(
         if photon > order + 2 and (
             add_linear < 1e-6 * linear and add_circular < 1e-6 * circular
         ):
-            break
-    return float(circular / linear)
+            return float(circular / linear)
+    msg = f"the circular ratio did not converge at {amplitude:.3g} V/m"
+    raise RuntimeError(msg)
 
 
 @dataclass(frozen=True)
@@ -210,6 +218,11 @@ class KeldyshRate:
                 f"not {self.polarisation!r}"
             )
             raise ValueError(msg)
+        for name in ("wavelength", "gap", "reduced_mass", "scale"):
+            value = getattr(self, name)
+            if not (np.isfinite(value) and value > 0):
+                msg = f"{name} must be finite and positive, not {value!r}"
+                raise ValueError(msg)
 
     def rate(self, amplitude: ArrayLike) -> np.ndarray:
         """Return the cycle-averaged rate in m^-3 s^-1 at an amplitude in V/m."""
@@ -220,7 +233,7 @@ class KeldyshRate:
                 circular_to_linear_ratio(
                     one, self.wavelength, self.gap, self.reduced_mass
                 )
-                if one > _SPAN[0]
+                if one > _NO_RATE
                 else 0.0
                 for one in field.ravel()
             ]
@@ -350,7 +363,9 @@ class SolidIonisation:
     ) -> np.ndarray:
         """Return the impact rate per electron at a mean kinetic energy in J, s^-1.
 
-        The share of a Maxwellian above the critical energy, times the collision rate.
+        The share of a Maxwellian above the critical energy, times the collision rate
+        with every unit whole: the propagation code multiplies by the share of units not
+        yet ionised (Deziel's Eq. 10 takes their density).
         """
         if not isinstance(self.avalanche, DynamicalAvalanche):
             msg = "the material has no dynamical avalanche"
@@ -380,7 +395,9 @@ class _Set:
 
 _SETS: Final = {
     # Calibration: Temnov 2006, doi:10.1103/PhysRevLett.97.237403, Table I, good to a
-    # factor of 3; whether its intensity is inside the sample is not stated.
+    # factor of 3; whether its intensity is inside the sample is not stated. Sapphire's
+    # point sits just past a channel closing of this model: its scale (about 300) makes
+    # the rate up to 5 times too high just below it. Refit over a range before use.
     "SiO2": _Set(9.0, 0.3, 1.0, 1e-15, 2.2e28, 150e-15, 1.1, 1.453,
                  (800e-9, 1e17, 7.5e37)),
     "Al2O3": _Set(9.9, 0.3, 1.0, 1.2e-15, 2.35e28, np.inf, 1.5, 1.76,
@@ -394,7 +411,7 @@ _SETS: Final = {
 
 
 @functools.cache
-def solid_ionisation(  # noqa: PLR0913 - the switches of the prototype
+def solid_ionisation(
     material: str,
     wavelength: float,
     *,

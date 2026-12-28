@@ -6,8 +6,10 @@
 import numpy as np
 import pytest
 from scipy.constants import c, e, epsilon_0, hbar, m_e
+from scipy.integrate import quad, solve_ivp
 
 from optmat.solid.ionisation import (
+    DynamicalAvalanche,
     KeldyshRate,
     SimpleAvalanche,
     circular_to_linear_ratio,
@@ -73,3 +75,95 @@ def test_corrected_avalanche_is_weaker():
         for k in (False, True)
     )
     assert old.simple_impact_rate(1e10) / new.simple_impact_rate(1e10) > 1.1 / np.log(2)
+
+
+@pytest.mark.parametrize(
+    ("wavelength", "field", "expected"),
+    [(800e-9, 5e10, 1.798), (1550e-9, 3e10, 1.525), (2000e-9, 2e10, 0.985)],
+)
+def test_circular_ratio_at_high_field(wavelength, field, expected):
+    """Values converged separately with 8192 times and 256 angles."""
+    ratio = circular_to_linear_ratio(field, wavelength, 9 * e, 0.3 * m_e)
+    assert ratio == pytest.approx(expected, rel=5e-3)
+
+
+def test_circular_ratio_does_not_collapse():
+    """A fixed time grid gave 2e-4 here."""
+    ratio = circular_to_linear_ratio(3e10, 2e-6, 9 * e, 0.3 * m_e)
+    assert ratio == pytest.approx(1.625, rel=5e-3)
+
+
+def test_circular_rate_is_linear_times_ratio():
+    """The polarisation switch and the scale reach the rate."""
+    linear = KeldyshRate(800e-9, 9 * e, 0.3 * m_e, 2.5)
+    circular = KeldyshRate(800e-9, 9 * e, 0.3 * m_e, 2.5, "circular")
+    ratio = circular_to_linear_ratio(1e10, 800e-9, 9 * e, 0.3 * m_e)
+    assert circular.rate(1e10) / linear.rate(1e10) == pytest.approx(ratio)
+    bare = keldysh_rate(1e10, 800e-9, 9 * e, 0.3 * m_e)
+    assert linear.rate(1e10) == pytest.approx(2.5 * bare)
+
+
+def test_calibration_point():
+    """Silica's rate at 10 TW/cm^2 inside is Temnov 2006's (Table I)."""
+    field = np.sqrt(2 * 1e17 / (1.453 * epsilon_0 * c))
+    rate = solid_ionisation("SiO2", 800e-9).photoionisation.rate(field)
+    assert rate == pytest.approx(7.5e37, rel=1e-6)
+
+
+def test_heating_power_against_the_equation_of_motion():
+    """The mean of force times velocity for m dv/dt = -eE - m v/tau."""
+    laws, field = solid_ionisation("SiO2", 800e-9), 1e10
+    omega, tau, mass = laws.omega, laws.collision_time, laws.drude_mass
+    period = 2 * np.pi / omega
+
+    def slopes(t, y):
+        force = -e * field * np.cos(omega * t)
+        return [force / mass - y[0] / tau, force * y[0]]
+
+    ends = [40 * period, 50 * period]
+    work = solve_ivp(
+        slopes, (0, ends[1]), [0, 0], "DOP853", ends, rtol=1e-10, atol=[1e-6, 1e-32]
+    ).y[1]
+    power = (work[1] - work[0]) / (10 * period)
+    assert laws.heating_power(field) == pytest.approx(power, rel=1e-6, abs=0)
+
+
+def test_critical_energy():
+    """The threshold ratio times the gap plus the cycle-averaged quiver energy."""
+    laws, field = solid_ionisation("SiO2", 800e-9), 1e10
+    phase = 2 * np.pi * np.arange(1000) / 1000
+    momentum = e * field / laws.omega * np.sin(phase)
+    quiver = np.mean(momentum**2) / (2 * laws.reduced_mass)
+    expected = 1.1 * (9 * e + quiver)
+    assert laws.critical_energy(field) == pytest.approx(expected, rel=1e-9, abs=0)
+
+
+def test_dynamical_impact_rate_against_quadrature():
+    """Collision rate at the mean energy times a Maxwellian's share above threshold."""
+    law = DynamicalAvalanche()
+    laws = solid_ionisation("SiO2", 800e-9, avalanche=law)
+    mean = 6 * e
+    lowest = float(laws.critical_energy(1e10)) / mean
+    share = quad(
+        lambda x: np.sqrt(27 / (2 * np.pi)) * np.sqrt(x) * np.exp(-1.5 * x),
+        lowest,
+        np.inf,
+    )[0]
+    speed = np.sqrt(2 * mean / laws.drude_mass)
+    expected = law.cross_section * laws.density * speed * share
+    assert laws.dynamical_impact_rate(mean, 1e10) == pytest.approx(expected, rel=1e-6)
+
+
+@pytest.mark.parametrize("field", [np.nan, np.inf, -1e9])
+def test_bad_amplitudes_refused(field):
+    """A failed field is not given a rate of zero."""
+    with pytest.raises(ValueError, match="finite and non-negative"):
+        keldysh_rate(field, 800e-9, 9 * e, m_e)
+
+
+@pytest.mark.parametrize("name", ["wavelength", "gap", "reduced_mass", "scale"])
+def test_bad_parameters_refused(name):
+    """Every parameter must be positive."""
+    values = {"wavelength": 800e-9, "gap": 9 * e, "reduced_mass": m_e, "scale": 1.0}
+    with pytest.raises(ValueError, match=name):
+        KeldyshRate(**{**values, name: -values[name]})
