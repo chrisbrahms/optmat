@@ -167,3 +167,20 @@ def test_bad_parameters_refused(name):
     values = {"wavelength": 800e-9, "gap": 9 * e, "reduced_mass": m_e, "scale": 1.0}
     with pytest.raises(ValueError, match=name):
         KeldyshRate(**{**values, name: -values[name]})
+
+
+def test_avalanche_coefficient():
+    """A stated coefficient gives coefficient times intensity, and no free energy."""
+    law = SimpleAvalanche(coefficient=0.7e-4, index=1.8)
+    laws = solid_ionisation("YAG", 1055e-9, avalanche=law)
+    amplitude = np.sqrt(2 * 1e17 / (1.8 * epsilon_0 * c))
+    assert float(laws.simple_impact_rate(amplitude)) == pytest.approx(
+        7e12, rel=1e-12, abs=0
+    )
+    strong = SimpleAvalanche(coefficient=1e-2, index=1.8)
+    with pytest.raises(ValueError, match="more energy than the heating"):
+        solid_ionisation("YAG", 1055e-9, avalanche=strong).simple_impact_rate(amplitude)
+    with pytest.raises(ValueError, match="go together"):
+        SimpleAvalanche(coefficient=1e-4)
+    with pytest.raises(ValueError, match="finite and positive"):
+        SimpleAvalanche(coefficient=-1e-4, index=1.8)

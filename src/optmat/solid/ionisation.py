@@ -261,10 +261,41 @@ class SimpleAvalanche:
     doi:10.1103/PhysRevB.73.035101). ``corrected=False`` is the common sigma I / gap,
     kept only to reproduce published simulations. ``saturates`` multiplies the rate by
     the share of units not yet ionised, which the propagation code applies.
+
+    With ``coefficient`` the rate is that number times the intensity in the medium, as
+    fits to damage thresholds state it (Xu 2007, doi:10.1016/j.optcom.2007.01.079, Eq.
+    1); ``corrected`` and the heating then play no part. Such a number belongs to its
+    own wavelength. The carriers' energy still comes from the Drude current, so a
+    coefficient above sigma / gap would create energy: ``simple_impact_rate`` refuses it.
+
+    Attributes
+    ----------
+    corrected : bool
+        Take ln 2 and the critical energy, not the gap alone.
+    saturates : bool
+        Stop at full ionisation.
+    coefficient : float or None
+        Impact rate per electron over intensity, m^2/J (1 cm^2/J is 1e-4 m^2/J).
+    index : float or None
+        Refractive index that turns the amplitude into intensity; with ``coefficient``.
     """
 
     corrected: bool = True
     saturates: bool = True
+    coefficient: float | None = None
+    index: float | None = None
+
+    def __post_init__(self) -> None:
+        """Refuse a coefficient without an index, or a non-positive number."""
+        if (self.coefficient is None) != (self.index is None):
+            msg = "an avalanche coefficient and its refractive index go together"
+            raise ValueError(msg)
+        for value in (self.coefficient, self.index):
+            if value is not None and not (np.isfinite(value) and value > 0):
+                msg = (
+                    f"coefficient and index must be finite and positive, not {value!r}"
+                )
+                raise ValueError(msg)
 
 
 @dataclass(frozen=True)
@@ -354,7 +385,16 @@ class SolidIonisation:
             msg = "the material has no simple avalanche"
             raise TypeError(msg)
         power = self.heating_power(amplitude)
-        if self.avalanche.corrected:
+        law = self.avalanche
+        if law.coefficient is not None and law.index is not None:
+            per_square = law.coefficient * law.index * epsilon_0 * c / 2
+            if per_square * self.gap > float(self.heating_power(1.0)):
+                msg = (
+                    "the avalanche coefficient takes more energy than the heating gives"
+                )
+                raise ValueError(msg)
+            return np.asarray(per_square * np.asarray(amplitude, dtype=float) ** 2)
+        if law.corrected:
             return np.asarray(np.log(2) * power / self.critical_energy(amplitude))
         return np.asarray(power / self.gap)
 
