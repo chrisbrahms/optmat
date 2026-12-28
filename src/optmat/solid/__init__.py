@@ -25,6 +25,7 @@ SOLID_DATA_DIRECTORY: Final = Path(__file__).parents[1] / "data" / "solid"
 _SUBMODULES: Final = (
     "bundle",
     "fitting",
+    "ionisation",
     "kerr",
     "models",
     "raman_response",
